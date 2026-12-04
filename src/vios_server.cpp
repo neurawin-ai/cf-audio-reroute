@@ -7,6 +7,10 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -67,6 +71,16 @@ private:
     bool verbose_ = false;
     std::vector<uint32_t> rates_;
 };
+
+void try_set_rt_priority(int prio) {
+#ifdef __linux__
+    sched_param sp{};
+    sp.sched_priority = prio;
+    (void)pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+#else
+    (void)prio;
+#endif
+}
 
 int create_memfd_shm(const char* name, size_t len, void** mapped_out) {
 #ifdef __linux__
@@ -343,7 +357,10 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
 
     // TX playback thread (guest -> host PipeWire/ALSA)
     std::thread tx_thread([&]() {
+        try_set_rt_priority(15);
         uint64_t total_pkts = 0;
+        bool logged_crosvm_4b_fix = false;
+        std::vector<uint8_t> tx_repair_buf;
         while (conn_alive.load() && !stop_flag.load()) {
             pollfd pfd{tx_pair[0], POLLIN, 0};
             if (poll(&pfd, 1, 200) <= 0) continue;
@@ -364,7 +381,30 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
             }
 
             const uint8_t* pcm_ptr = static_cast<const uint8_t*>(tx_shm) + msg.buffer_offset;
-            const uint32_t latency = backend_->write_playback(sid, pcm_ptr, msg.buffer_len);
+            uint32_t latency = 0;
+            // Work around upstream crosvm vios_backend double-consume bug
+            // (worker.rs read_obj + streams.rs reader.consume(4) drops the first 4 bytes
+            // of every TX period, turning 4096B into 4092B = -977 ppm rate deficit).
+            // Automatically becomes a zero-overhead no-op on patched crosvm builds.
+            constexpr size_t kXferHdrBytes = sizeof(vios::virtio_snd_pcm_xfer);
+            const uint32_t expected_period = (sid < streams_.size()) ? streams_[sid].period_bytes : 0;
+            if (expected_period > kXferHdrBytes &&
+                msg.buffer_len + kXferHdrBytes == expected_period &&
+                msg.buffer_len >= kXferHdrBytes) {
+                if (!logged_crosvm_4b_fix) {
+                    logged_crosvm_4b_fix = true;
+                    std::cout << "[vios-tx] detected crosvm 4B double-consume (" << msg.buffer_len
+                              << "B vs period=" << expected_period
+                              << "B) — restoring missing first frame per period\n"
+                              << std::flush;
+                }
+                tx_repair_buf.resize(expected_period);
+                std::memcpy(tx_repair_buf.data(), pcm_ptr, kXferHdrBytes);
+                std::memcpy(tx_repair_buf.data() + kXferHdrBytes, pcm_ptr, msg.buffer_len);
+                latency = backend_->write_playback(sid, tx_repair_buf.data(), tx_repair_buf.size());
+            } else {
+                latency = backend_->write_playback(sid, pcm_ptr, msg.buffer_len);
+            }
             if (!send_io_status(tx_pair[0], msg.buffer_offset,
                                 static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
                                 latency, msg.buffer_len)) {
@@ -381,6 +421,7 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
 
     // RX capture thread (host mic/silence -> guest)
     std::thread rx_thread([&]() {
+        try_set_rt_priority(15);
         while (conn_alive.load() && !stop_flag.load()) {
             pollfd pfd{rx_pair[0], POLLIN, 0};
             if (poll(&pfd, 1, 200) <= 0) continue;

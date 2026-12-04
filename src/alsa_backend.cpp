@@ -127,6 +127,16 @@ public:
 
     bool prepare_stream(uint32_t stream_id) override {
         if (stream_id >= slots_.size()) return false;
+        bool need_open = false;
+        StreamDescriptor saved_desc;
+        {
+            std::lock_guard<std::mutex> lk(slots_[stream_id]->mtx);
+            if (!slots_[stream_id]->pcm && slots_[stream_id]->desc.sample_rate > 0) {
+                need_open = true;
+                saved_desc = slots_[stream_id]->desc;
+            }
+        }
+        if (need_open && !configure_stream(saved_desc)) return false;
         std::lock_guard<std::mutex> lk(slots_[stream_id]->mtx);
         if (slots_[stream_id]->pcm) {
             snd_pcm_prepare(slots_[stream_id]->pcm);
@@ -136,6 +146,16 @@ public:
 
     bool start_stream(uint32_t stream_id) override {
         if (stream_id >= slots_.size()) return false;
+        bool need_open = false;
+        StreamDescriptor saved_desc;
+        {
+            std::lock_guard<std::mutex> lk(slots_[stream_id]->mtx);
+            if (!slots_[stream_id]->pcm && slots_[stream_id]->desc.sample_rate > 0) {
+                need_open = true;
+                saved_desc = slots_[stream_id]->desc;
+            }
+        }
+        if (need_open && !configure_stream(saved_desc)) return false;
         if (opts_.verbose) {
             std::cout << "[alsa] START stream " << stream_id << "\n";
         }
