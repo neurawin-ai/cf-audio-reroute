@@ -1,0 +1,51 @@
+# Phase-2 Upstreamable Cuttlefish Host Patch Reference (AOSP 17 device/google/cuttlefish)
+#
+# Adds `--external_audio_server_path=<unix_sock>` to assemble_cvd / run_cvd so Cuttlefish
+# keeps `enable_audio=true` in guest bootconfig (preserving virtio-snd + AIDL Audio HAL)
+# while pointing `crosvm --sound=` at an external ViOS audio server (`cf-audio-reroute`)
+# and skipping audio_server.sock creation in `streamer.cpp`.
+#
+# Target files in device/google/cuttlefish (or google/android-cuttlefish):
+#   1. host/commands/assemble_cvd/flags.cc
+#   2. host/libs/config/cuttlefish_config.h + cuttlefish_config_instance.cpp
+#   3. host/commands/run_cvd/launch/streamer.cpp
+#   4. host/libs/vm_manager/crosvm_manager.cpp
+
+--- a/host/commands/assemble_cvd/flags.cc
++++ b/host/commands/assemble_cvd/flags.cc
+@@ -478,6 +478,9 @@
+ DEFINE_vec(enable_audio, fmt::format("{}", CF_DEFAULTS_ENABLE_AUDIO),
+            "Whether to play or capture audio");
++DEFINE_string(external_audio_server_path, "",
++              "Optional Unix SEQPACKET socket path of an external ViOS v2 audio server "
++              "(e.g. cf-audio-reroute). Decouples virtio-snd from WebRTC audio.");
+ 
+--- a/host/commands/run_cvd/launch/streamer.cpp
++++ b/host/commands/run_cvd/launch/streamer.cpp
+@@ -126,7 +126,7 @@
+     cmd.AddParameter("-keyboard_fd=",
+                      input_connections_provider_.KeyboardConnection());
+     cmd.AddParameter("-frame_server_fd=", frames_server_);
+-    if (instance_.enable_audio()) {
++    if (instance_.enable_audio() && instance_.external_audio_server_path().empty()) {
+       cmd.AddParameter("--audio_server_fd=", audio_server_);
+     }
+@@ -152,7 +152,7 @@
+     frames_server_ = CreateUnixInputServer(instance_.frames_socket_path());
+     CF_EXPECT(frames_server_->IsOpen(), frames_server_->StrError());
+-    if (instance_.enable_audio()) {
++    if (instance_.enable_audio() && instance_.external_audio_server_path().empty()) {
+       auto path = config_.ForDefaultInstance().audio_server_path();
+       audio_server_ =
+           SharedFD::SocketLocalServer(path, false, SOCK_SEQPACKET, 0666);
+
+--- a/host/libs/vm_manager/crosvm_manager.cpp
++++ b/host/libs/vm_manager/crosvm_manager.cpp
+@@ -955,7 +955,10 @@
+   if (instance.enable_audio()) {
+-    crosvm_cmd.Cmd().AddParameter("--sound=", instance.audio_server_path());
++    const auto audio_sock = instance.external_audio_server_path().empty()
++                                ? instance.audio_server_path()
++                                : instance.external_audio_server_path();
++    crosvm_cmd.Cmd().AddParameter("--sound=", audio_sock);
+   }
