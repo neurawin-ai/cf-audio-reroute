@@ -483,8 +483,12 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
             backend_->submit_playback(pkt);
 
             if (cfg_.verbose && (++total_pkts == 1 || (total_pkts % 500) == 0)) {
+                bool nonzero = false;
+                for (size_t i = 0; i < pcm_len; ++i) {
+                    if (pcm_ptr[i] != 0) { nonzero = true; break; }
+                }
                 std::cout << "[vios-tx] stream=" << sid << " pkts=" << total_pkts
-                          << " len=" << msg.buffer_len << "B\n";
+                          << " len=" << msg.buffer_len << "B pcm=" << (nonzero ? "audio" : "silence") << "\n";
             }
         }
     });

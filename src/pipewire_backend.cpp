@@ -5,12 +5,13 @@
 // Exposes each AAOS virtio-snd bus as an independent uncompressed 48 kHz PCM PipeWire node
 // (cf-bus00-media, cf-bus01-nav, cf-bus02-notif, ..., cf-mic-in), bypassing WebRTC & Chromium.
 //
-// Architecture:
-//   - Non-blocking ViOS TX ingress queues each guest period into a clean per-stream SPSC
-//     staging buffer (accepting PREPARE pre-fill without dropping frames or blocking other buses).
-//   - PipeWire's RT callback pulls clean PCM at the real USB DAC clock rate with zero locks.
-//   - A lightweight completion worker sends ViOS IoStatusMsg replies as the DAC consumes each
-//     period, naturally locking Android's virtual audio clock to the host hardware crystal.
+// Architecture (matching Cuttlefish host/frontend/webrtc/audio_handler.cpp):
+//   - crosvm's vios_backend already paces virtio-snd periods on its own 48 kHz timer.
+//   - submit_playback() copies each period into a clean per-stream SPSC pre-buffer and
+//     acknowledges IoStatusMsg(VIRTIO_SND_S_OK) immediately — never blocking tx_thread,
+//     never double-pacing crosvm, and never triggering ALSA wait_for_avail (-EIO) timeouts.
+//   - PipeWire's RT callback waits once per START for a small ~42 ms pre-buffer cushion,
+//     then drains clean uncompressed PCM directly to the host USB DAC with zero locks.
 
 #ifdef HAVE_PIPEWIRE
 
@@ -28,12 +29,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace neurawin {
@@ -75,38 +74,25 @@ enum class StreamState : uint8_t {
     Started = 2,
 };
 
-struct PendingPacket {
-    uint32_t buffer_offset = 0;
-    uint32_t original_len = 0;
-    uint64_t end_pos = 0;  // Monotonic ring write_pos after this period's bytes
-};
-
-struct CompletedPacket {
-    uint32_t buffer_offset = 0;
-    uint32_t status = static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK);
-    uint32_t latency_bytes = 0;
-    uint32_t consumed_length = 0;
-};
-
 struct PwStreamSlot {
-    // Protects desc, stream, state, pending, and serializes non-RT ring production/flushes.
+    // Protects desc, stream, state, and serializes non-RT ring writes.
     // NEVER acquired by PipeWire's RT callbacks.
     std::mutex ctrl_mtx;
     StreamDescriptor desc;
     pw_stream* stream = nullptr;
     StreamState state = StreamState::Idle;
-    std::deque<PendingPacket> pending;
 
     SpscRingBuffer ring{262144};
-    int completion_efd = -1;  // Non-owning handle to backend's shared playback completion eventfd
-    int rx_efd = -1;          // Owned eventfd for capture stream wakeups
+    int rx_efd = -1;  // Owned eventfd for capture stream wakeups
 
     std::atomic<bool> running{false};
+    std::atomic<bool> primed{false};
     std::atomic<uint64_t> flush_pos{0};
     std::atomic<uint32_t> frame_bytes{4};
     std::atomic<uint32_t> default_quantum_bytes{4096};
-    std::atomic<bool> has_played_data{false};
+    std::atomic<uint32_t> preroll_bytes{8192};
     std::atomic<uint64_t> underruns{0};
+    std::atomic<uint64_t> overruns{0};
     std::atomic<uint64_t> bytes_transferred{0};
 
     PwStreamSlot() {
@@ -129,8 +115,7 @@ struct PwStreamSlot {
     }
 };
 
-// PipeWire RT playback callback: lock-free, pulls clean PCM at the USB DAC clock rate
-// and wakes the completion worker as bytes are consumed.
+// PipeWire RT playback callback: lock-free, pulls clean PCM from the pre-buffer ring.
 static void on_playback_process(void* userdata) {
     auto* slot = static_cast<PwStreamSlot*>(userdata);
     pw_buffer* b = pw_stream_dequeue_buffer(slot->stream);
@@ -161,20 +146,41 @@ static void on_playback_process(void* userdata) {
     // O(1), monotonic, idempotent flush of any stale bytes from before the last STOP/PREPARE.
     slot->ring.advance_read_to(slot->flush_pos.load(std::memory_order_acquire));
 
-    size_t got = 0;
     if (!slot->running.load(std::memory_order_acquire)) {
         std::memset(dst, 0, req_bytes);
     } else {
-        got = slot->ring.read(dst, req_bytes);
-        slot->bytes_transferred.fetch_add(got, std::memory_order_relaxed);
-        if (got > 0) {
-            slot->has_played_data.store(true, std::memory_order_relaxed);
+        // One-time pre-roll per START (~42 ms cushion) so the playback buffer absorbs
+        // guest/host jitter cleanly. Never re-enters pre-roll mid-stream.
+        if (!slot->primed.load(std::memory_order_acquire)) {
+            const uint32_t need = slot->preroll_bytes.load(std::memory_order_acquire);
+            if (slot->ring.available_read() < need) {
+                std::memset(dst, 0, req_bytes);
+                buf->datas[0].chunk->offset = 0;
+                buf->datas[0].chunk->stride = static_cast<int32_t>(stride);
+                buf->datas[0].chunk->size = req_bytes;
+                pw_stream_queue_buffer(slot->stream, b);
+                return;
+            }
+            slot->primed.store(true, std::memory_order_release);
         }
+
+        // Gentle long-term crystal drift guard: if crosvm's monotonic timer runs slightly
+        // faster than the USB DAC crystal over hours (>192 ms queued), trim back to ~85 ms.
+        const size_t avail = slot->ring.available_read();
+        const size_t max_cushion = std::max<size_t>(req_bytes * 9, 36864);
+        if (avail > max_cushion) {
+            const size_t target = std::max<size_t>(req_bytes * 4, 16384);
+            size_t excess = avail - target;
+            excess -= (excess % stride);
+            slot->ring.advance_read_to(slot->ring.read_pos() + excess);
+            slot->overruns.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        const size_t got = slot->ring.read(dst, req_bytes);
+        slot->bytes_transferred.fetch_add(got, std::memory_order_relaxed);
         if (got < req_bytes) {
             std::memset(dst + got, 0, req_bytes - got);
-            if (slot->has_played_data.load(std::memory_order_relaxed)) {
-                slot->underruns.fetch_add(1, std::memory_order_relaxed);
-            }
+            slot->underruns.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -182,10 +188,6 @@ static void on_playback_process(void* userdata) {
     buf->datas[0].chunk->stride = static_cast<int32_t>(stride);
     buf->datas[0].chunk->size = req_bytes;
     pw_stream_queue_buffer(slot->stream, b);
-
-    if (got > 0) {
-        signal_efd(slot->completion_efd);
-    }
 }
 
 static void on_capture_process(void* userdata) {
@@ -226,7 +228,6 @@ public:
     explicit PipeWireBackend(const BackendOptions& opts) : opts_(opts) {}
 
     ~PipeWireBackend() override {
-        stop_completion_worker();
         if (loop_) {
             pw_thread_loop_lock(loop_);
             for (auto& slot : slots_) {
@@ -238,10 +239,6 @@ public:
             pw_thread_loop_unlock(loop_);
             pw_thread_loop_stop(loop_);
             pw_thread_loop_destroy(loop_);
-        }
-        if (completion_efd_ >= 0) {
-            close(completion_efd_);
-            completion_efd_ = -1;
         }
         pw_deinit();
     }
@@ -258,20 +255,10 @@ public:
             return false;
         }
 
-        completion_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (completion_efd_ < 0) {
-            std::perror("[pipewire] eventfd");
-            return false;
-        }
-
         slots_.resize(num_streams);
         for (uint32_t i = 0; i < num_streams; ++i) {
             slots_[i] = std::make_unique<PwStreamSlot>();
-            slots_[i]->completion_efd = completion_efd_;
         }
-
-        worker_stop_.store(false, std::memory_order_release);
-        completion_thread_ = std::thread([this]() { completion_loop(); });
         return true;
     }
 
@@ -283,121 +270,77 @@ public:
     bool configure_stream(const StreamDescriptor& desc) override {
         if (desc.stream_id >= slots_.size()) return false;
         auto& slot = *slots_[desc.stream_id];
-        std::vector<CompletedPacket> flushed;
-        bool ok = false;
-        {
-            std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-            ok = configure_locked(slot, desc, flushed);
-        }
-        emit_completions(flushed);
-        return ok;
+        std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
+        return configure_locked(slot, desc);
     }
 
     bool prepare_stream(uint32_t stream_id) override {
         if (stream_id >= slots_.size()) return false;
         auto& slot = *slots_[stream_id];
-        std::vector<CompletedPacket> flushed;
-        bool ok = true;
-        {
-            std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-            if (!slot.stream && slot.desc.sample_rate > 0) {
-                ok = configure_locked(slot, slot.desc, flushed);
-            } else if (slot.stream && slot.ring.available_write() < 65536) {
-                // Safeguard: if repeated STOP/PREPARE cycles without START filled the ring
-                // with un-drained stale bytes, recreate the stream to reset cleanly.
-                ok = configure_locked(slot, slot.desc, flushed, /*force_recreate=*/true);
-            }
-            if (ok) {
-                drain_pending_locked(slot, flushed);
-                slot.flush_pos.store(slot.ring.write_pos(), std::memory_order_release);
-                slot.has_played_data.store(false, std::memory_order_relaxed);
-                slot.state = StreamState::Prepared;
-            }
+        std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
+        if (!slot.stream && slot.desc.sample_rate > 0) {
+            if (!configure_locked(slot, slot.desc)) return false;
+        } else if (slot.stream && slot.ring.available_write() < 65536) {
+            if (!configure_locked(slot, slot.desc, /*force_recreate=*/true)) return false;
         }
-        emit_completions(flushed);
-        return ok;
+        slot.flush_pos.store(slot.ring.write_pos(), std::memory_order_release);
+        slot.primed.store(false, std::memory_order_release);
+        slot.state = StreamState::Prepared;
+        return true;
     }
 
     bool start_stream(uint32_t stream_id) override {
         if (stream_id >= slots_.size()) return false;
         auto& slot = *slots_[stream_id];
-        std::vector<CompletedPacket> flushed;
-        bool ok = true;
-        {
-            std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-            if (!slot.stream && slot.desc.sample_rate > 0) {
-                ok = configure_locked(slot, slot.desc, flushed);
-            }
-            if (ok) {
-                slot.state = StreamState::Started;
-                slot.running.store(true, std::memory_order_release);
-                if (slot.stream) {
-                    pw_thread_loop_lock(loop_);
-                    pw_stream_set_active(slot.stream, true);
-                    pw_thread_loop_unlock(loop_);
-                }
-                if (opts_.verbose) {
-                    std::cout << "[pipewire] START stream " << stream_id << " (" << slot.desc.node_name
-                              << ") prebuffered=" << effective_queued_bytes(slot) << "B\n";
-                }
-            }
+        std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
+        if (!slot.stream && slot.desc.sample_rate > 0) {
+            if (!configure_locked(slot, slot.desc)) return false;
         }
-        emit_completions(flushed);
-        return ok;
+        slot.primed.store(false, std::memory_order_release);
+        slot.state = StreamState::Started;
+        slot.running.store(true, std::memory_order_release);
+        if (slot.stream) {
+            pw_thread_loop_lock(loop_);
+            pw_stream_set_active(slot.stream, true);
+            pw_thread_loop_unlock(loop_);
+        }
+        if (opts_.verbose) {
+            std::cout << "[pipewire] START stream " << stream_id << " (" << slot.desc.node_name
+                      << ") prebuffered=" << effective_queued_bytes(slot) << "B\n";
+        }
+        return true;
     }
 
     bool stop_stream(uint32_t stream_id) override {
-        return stop_or_release(stream_id, /*log_stats=*/true);
+        return stop_or_release(stream_id, /*deactivate_pw=*/false, /*log_stats=*/true);
     }
 
     bool release_stream(uint32_t stream_id) override {
-        return stop_or_release(stream_id, /*log_stats=*/false);
+        return stop_or_release(stream_id, /*deactivate_pw=*/true, /*log_stats=*/false);
     }
 
+    // Immediate non-blocking enqueue + ViOS ACK (matching Cuttlefish audio_handler.cpp):
+    // crosvm's own vios_backend timer paces virtio-snd; we never double-pace or block tx_thread.
     void submit_playback(const PlaybackPacket& pkt) override {
         if (pkt.stream_id >= slots_.size()) {
-            emit_one(pkt.buffer_offset,
+            emit_ack(pkt.buffer_offset,
                      static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_BAD_MSG),
                      0, 0);
             return;
         }
 
         auto& slot = *slots_[pkt.stream_id];
-        bool complete_now = false;
-        uint32_t immediate_latency = 0;
-
         {
             std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-            if (slot.state == StreamState::Idle) {
-                // Late packet after STOP/RELEASE: complete immediately so tx_shm never leaks.
-                complete_now = true;
-            } else if (slot.ring.available_write() < pkt.pcm_len) {
-                // Staging buffer full (e.g. host sink paused/unlinked): drop whole period
-                // (never partial-write, preserving L/R frame alignment) and complete immediately.
-                complete_now = true;
-                immediate_latency = effective_queued_bytes(slot);
-            } else {
+            if (slot.state != StreamState::Idle && slot.ring.available_write() >= pkt.pcm_len) {
                 (void)slot.ring.write(pkt.pcm_data, pkt.pcm_len);
-                const uint64_t end_pos = slot.ring.write_pos();
-                slot.pending.push_back(PendingPacket{
-                    pkt.buffer_offset,
-                    pkt.original_len,
-                    end_pos,
-                });
-                // Handle the rare case where RT callback already consumed up to end_pos
-                // before we pushed the pending record.
-                if (slot.ring.read_pos() >= end_pos) {
-                    signal_efd(completion_efd_);
-                }
             }
         }
 
-        if (complete_now) {
-            emit_one(pkt.buffer_offset,
-                     static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
-                     immediate_latency,
-                     pkt.original_len);
-        }
+        emit_ack(pkt.buffer_offset,
+                 static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
+                 0,
+                 pkt.original_len);
     }
 
     uint32_t read_capture(uint32_t stream_id, uint8_t* data, size_t len) override {
@@ -446,30 +389,23 @@ private:
         return (w > r) ? static_cast<uint32_t>(w - r) : 0;
     }
 
-    static void drain_pending_locked(PwStreamSlot& slot, std::vector<CompletedPacket>& out) {
-        while (!slot.pending.empty()) {
-            const auto pc = slot.pending.front();
-            slot.pending.pop_front();
-            out.push_back(CompletedPacket{
-                pc.buffer_offset,
-                static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
-                0,
-                pc.original_len,
-            });
+    void emit_ack(uint32_t offset, uint32_t status, uint32_t latency, uint32_t consumed) {
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        if (complete_cb_) {
+            complete_cb_(offset, status, latency, consumed);
         }
     }
 
     bool configure_locked(PwStreamSlot& slot,
                           const StreamDescriptor& desc,
-                          std::vector<CompletedPacket>& flushed,
                           bool force_recreate = false) {
         const uint32_t bps = std::max<uint32_t>(1, vios::format_bytes_per_sample(desc.format));
         const uint32_t frame_bytes = bps * std::max<uint32_t>(1, static_cast<uint32_t>(desc.channels));
         const uint32_t period_frames = (desc.period_bytes > 0) ? (desc.period_bytes / frame_bytes) : 1024;
         const uint32_t quantum_frames = std::clamp<uint32_t>(period_frames, 256, 1024);
+        const uint32_t preroll = std::clamp<uint32_t>(
+            (desc.period_bytes > 0 ? desc.period_bytes * 2 : 8192), 8192, 16384);
 
-        // Reuse the connected PipeWire node when audio format is unchanged — avoids
-        // WirePlumber teardown/re-routing dropouts on guest ALSA XRUN recoveries.
         if (!force_recreate &&
             slot.stream &&
             slot.desc.direction == desc.direction &&
@@ -480,6 +416,7 @@ private:
             slot.desc = desc;
             slot.frame_bytes.store(frame_bytes, std::memory_order_release);
             slot.default_quantum_bytes.store(quantum_frames * frame_bytes, std::memory_order_release);
+            slot.preroll_bytes.store(preroll, std::memory_order_release);
             if (opts_.verbose) {
                 std::cout << "[pipewire] reused stream " << desc.stream_id << " (" << desc.node_name
                           << ") " << desc.sample_rate << " Hz " << int(desc.channels) << "ch"
@@ -489,21 +426,20 @@ private:
         }
 
         slot.running.store(false, std::memory_order_release);
+        slot.primed.store(false, std::memory_order_release);
         slot.state = StreamState::Idle;
-        drain_pending_locked(slot, flushed);
 
         pw_thread_loop_lock(loop_);
         if (slot.stream) {
             pw_stream_destroy(slot.stream);
             slot.stream = nullptr;
         }
-        // Safe to reset ring now: ctrl_mtx is held AND pw_stream_destroy has detached the RT thread.
         slot.ring.reset();
         slot.flush_pos.store(0, std::memory_order_release);
-        slot.has_played_data.store(false, std::memory_order_relaxed);
         slot.desc = desc;
         slot.frame_bytes.store(frame_bytes, std::memory_order_release);
         slot.default_quantum_bytes.store(quantum_frames * frame_bytes, std::memory_order_release);
+        slot.preroll_bytes.store(preroll, std::memory_order_release);
 
         const bool is_playback = (desc.direction == vios::AudioStreamDirection::VIRTIO_SND_D_OUTPUT);
         const char* media_role = "Music";
@@ -587,94 +523,31 @@ private:
         return true;
     }
 
-    bool stop_or_release(uint32_t stream_id, bool log_stats) {
+    bool stop_or_release(uint32_t stream_id, bool deactivate_pw, bool log_stats) {
         if (stream_id >= slots_.size()) return false;
         auto& slot = *slots_[stream_id];
-        std::vector<CompletedPacket> flushed;
-        {
-            std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-            slot.running.store(false, std::memory_order_release);
-            slot.state = StreamState::Idle;
-            signal_efd(slot.rx_efd);
-            if (slot.stream) {
-                pw_thread_loop_lock(loop_);
-                pw_stream_set_active(slot.stream, false);
-                pw_thread_loop_unlock(loop_);
-            }
-            drain_pending_locked(slot, flushed);
-            slot.flush_pos.store(slot.ring.write_pos(), std::memory_order_release);
-            if (log_stats && opts_.verbose) {
-                std::cout << "[pipewire] STOP stream " << stream_id << " (" << slot.desc.node_name
-                          << ") transferred=" << slot.bytes_transferred.load()
-                          << "B underruns=" << slot.underruns.load()
-                          << " flushed=" << flushed.size() << "\n";
-            }
+        std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
+        slot.running.store(false, std::memory_order_release);
+        slot.primed.store(false, std::memory_order_release);
+        slot.state = StreamState::Idle;
+        signal_efd(slot.rx_efd);
+        if (deactivate_pw && slot.stream) {
+            pw_thread_loop_lock(loop_);
+            pw_stream_set_active(slot.stream, false);
+            pw_thread_loop_unlock(loop_);
         }
-        emit_completions(flushed);
+        slot.flush_pos.store(slot.ring.write_pos(), std::memory_order_release);
+        if (log_stats && opts_.verbose) {
+            std::cout << "[pipewire] STOP stream " << stream_id << " (" << slot.desc.node_name
+                      << ") transferred=" << slot.bytes_transferred.load()
+                      << "B underruns=" << slot.underruns.load()
+                      << " overruns=" << slot.overruns.load() << "\n";
+        }
         return true;
-    }
-
-    void emit_one(uint32_t offset, uint32_t status, uint32_t latency, uint32_t consumed) {
-        std::lock_guard<std::mutex> lk(cb_mtx_);
-        if (complete_cb_) {
-            complete_cb_(offset, status, latency, consumed);
-        }
-    }
-
-    void emit_completions(const std::vector<CompletedPacket>& batch) {
-        if (batch.empty()) return;
-        std::lock_guard<std::mutex> lk(cb_mtx_);
-        if (!complete_cb_) return;
-        for (const auto& c : batch) {
-            complete_cb_(c.buffer_offset, c.status, c.latency_bytes, c.consumed_length);
-        }
-    }
-
-    void completion_loop() {
-        std::vector<CompletedPacket> batch;
-        batch.reserve(16);
-        while (!worker_stop_.load(std::memory_order_acquire)) {
-            pollfd pfd{completion_efd_, POLLIN, 0};
-            if (poll(&pfd, 1, 100) <= 0) continue;
-            drain_efd(completion_efd_);
-
-            batch.clear();
-            for (auto& slot_ptr : slots_) {
-                if (!slot_ptr) continue;
-                auto& slot = *slot_ptr;
-                std::lock_guard<std::mutex> lk(slot.ctrl_mtx);
-                if (slot.pending.empty()) continue;
-
-                const uint64_t consumed = slot.ring.read_pos();
-                const uint32_t latency = effective_queued_bytes(slot);
-                while (!slot.pending.empty() && consumed >= slot.pending.front().end_pos) {
-                    const auto pc = slot.pending.front();
-                    slot.pending.pop_front();
-                    batch.push_back(CompletedPacket{
-                        pc.buffer_offset,
-                        static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
-                        latency,
-                        pc.original_len,
-                    });
-                }
-            }
-            emit_completions(batch);
-        }
-    }
-
-    void stop_completion_worker() {
-        worker_stop_.store(true, std::memory_order_release);
-        signal_efd(completion_efd_);
-        if (completion_thread_.joinable()) {
-            completion_thread_.join();
-        }
     }
 
     BackendOptions opts_;
     pw_thread_loop* loop_ = nullptr;
-    int completion_efd_ = -1;
-    std::atomic<bool> worker_stop_{false};
-    std::thread completion_thread_;
     std::mutex cb_mtx_;
     PlaybackCompleteFn complete_cb_;
     std::vector<std::unique_ptr<PwStreamSlot>> slots_;
