@@ -1,8 +1,8 @@
 // Copyright 2026 NeuraWin Tech AB
 // Licensed under the Apache License, Version 2.0
 //
-// Lock-free single-producer, single-consumer (SPSC) byte ring buffer for decoupling
-// the ViOS socket I/O thread from real-time PipeWire / ALSA audio callbacks.
+// Lock-free single-producer, single-consumer (SPSC) byte ring buffer with monotonic
+// 64-bit byte cursors for decoupling ViOS socket I/O from real-time audio callbacks.
 
 #pragma once
 
@@ -30,44 +30,39 @@ public:
 
     size_t capacity() const { return capacity_; }
 
-    size_t write_pos() const {
+    uint64_t write_pos() const {
         return write_pos_.load(std::memory_order_acquire);
     }
 
+    uint64_t read_pos() const {
+        return read_pos_.load(std::memory_order_acquire);
+    }
+
     size_t available_read() const {
-        const size_t w = write_pos_.load(std::memory_order_acquire);
-        const size_t r = read_pos_.load(std::memory_order_relaxed);
-        const size_t used = w - r;
-        return (used <= capacity_) ? used : 0;
+        const uint64_t w = write_pos_.load(std::memory_order_acquire);
+        const uint64_t r = read_pos_.load(std::memory_order_acquire);
+        if (w < r) return 0;
+        const uint64_t used = w - r;
+        return (used <= capacity_) ? static_cast<size_t>(used) : 0;
     }
 
     size_t available_write() const {
-        const size_t w = write_pos_.load(std::memory_order_relaxed);
-        const size_t r = read_pos_.load(std::memory_order_acquire);
-        const size_t used = w - r;
-        return (used <= capacity_) ? (capacity_ - used) : 0;
+        const uint64_t w = write_pos_.load(std::memory_order_relaxed);
+        const uint64_t r = read_pos_.load(std::memory_order_acquire);
+        if (w < r) return capacity_;
+        const uint64_t used = w - r;
+        return (used <= capacity_) ? (capacity_ - static_cast<size_t>(used)) : 0;
     }
 
-    // Consumer-only O(1) skip (never modifies write_pos_).
-    size_t skip(size_t len) {
-        const size_t avail = available_read();
-        const size_t to_skip = std::min(len, avail);
-        if (to_skip == 0) return 0;
-        const size_t r = read_pos_.load(std::memory_order_relaxed);
-        read_pos_.store(r + to_skip, std::memory_order_release);
-        return to_skip;
-    }
-
-    // Consumer-only lock-free flush up to a previously snapshotted write_pos().
-    // Discards stale data written before target_pos while preserving newer frames.
-    void advance_read_to(size_t target_pos) {
-        const size_t r = read_pos_.load(std::memory_order_relaxed);
-        const size_t w = write_pos_.load(std::memory_order_acquire);
-        const size_t dist_to_w = w - r;
-        if (dist_to_w > capacity_) return;
-        const size_t dist_to_target = target_pos - r;
-        if (dist_to_target <= dist_to_w) {
-            read_pos_.store(target_pos, std::memory_order_release);
+    // Consumer-only lock-free advance up to a monotonic watermark <= write_pos.
+    // Idempotent: discards stale bytes before target_pos while preserving newer bytes.
+    void advance_read_to(uint64_t target_pos) {
+        const uint64_t r = read_pos_.load(std::memory_order_relaxed);
+        if (target_pos <= r) return;
+        const uint64_t w = write_pos_.load(std::memory_order_acquire);
+        const uint64_t clamped = std::min(target_pos, w);
+        if (clamped > r) {
+            read_pos_.store(clamped, std::memory_order_release);
         }
     }
 
@@ -76,8 +71,8 @@ public:
         const size_t to_write = std::min(len, avail);
         if (to_write == 0) return 0;
 
-        const size_t w = write_pos_.load(std::memory_order_relaxed);
-        const size_t offset = w & mask_;
+        const uint64_t w = write_pos_.load(std::memory_order_relaxed);
+        const size_t offset = static_cast<size_t>(w & mask_);
         const size_t first = std::min(to_write, capacity_ - offset);
         std::memcpy(buf_.data() + offset, src, first);
         if (to_write > first) {
@@ -92,8 +87,8 @@ public:
         const size_t to_read = std::min(len, avail);
         if (to_read == 0) return 0;
 
-        const size_t r = read_pos_.load(std::memory_order_relaxed);
-        const size_t offset = r & mask_;
+        const uint64_t r = read_pos_.load(std::memory_order_relaxed);
+        const size_t offset = static_cast<size_t>(r & mask_);
         const size_t first = std::min(to_read, capacity_ - offset);
         std::memcpy(dst, buf_.data() + offset, first);
         if (to_read > first) {
@@ -113,8 +108,8 @@ private:
     size_t capacity_;
     size_t mask_;
     std::vector<uint8_t> buf_;
-    alignas(64) std::atomic<size_t> write_pos_{0};
-    alignas(64) std::atomic<size_t> read_pos_{0};
+    alignas(64) std::atomic<uint64_t> write_pos_{0};
+    alignas(64) std::atomic<uint64_t> read_pos_{0};
 };
 
 }  // namespace neurawin

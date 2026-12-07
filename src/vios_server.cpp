@@ -18,57 +18,110 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <thread>
 
 namespace neurawin {
 namespace {
 
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+#ifdef SOCK_CLOEXEC
+constexpr int kSeqPacketType = SOCK_SEQPACKET | SOCK_CLOEXEC;
+#else
+constexpr int kSeqPacketType = SOCK_SEQPACKET;
+#endif
+
 class NullBackend final : public AudioBackend {
 public:
     explicit NullBackend(const BackendOptions& opts) : verbose_(opts.verbose) {}
+
     bool init(uint32_t num_streams) override {
+        std::lock_guard<std::mutex> lk(mtx_);
         rates_.assign(num_streams, 48000 * 4);
         return true;
     }
+
+    void set_playback_complete_cb(PlaybackCompleteFn cb) override {
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        complete_cb_ = std::move(cb);
+    }
+
     bool configure_stream(const StreamDescriptor& desc) override {
+        std::lock_guard<std::mutex> lk(mtx_);
         if (desc.stream_id >= rates_.size()) return false;
         const uint32_t bps = std::max<uint32_t>(1, vios::format_bytes_per_sample(desc.format));
         rates_[desc.stream_id] = desc.sample_rate * desc.channels * bps;
         return true;
     }
+
     bool prepare_stream(uint32_t) override { return true; }
+
     bool start_stream(uint32_t id) override {
         if (verbose_) std::cout << "[null] START stream " << id << "\n";
         return true;
     }
+
     bool stop_stream(uint32_t id) override {
         if (verbose_) std::cout << "[null] STOP stream " << id << "\n";
         return true;
     }
+
     bool release_stream(uint32_t) override { return true; }
-    uint32_t write_playback(uint32_t id, const uint8_t*, size_t len) override {
-        if (id < rates_.size() && rates_[id] > 0) {
-            const auto us = (len * 1000000ULL) / rates_[id];
+
+    void submit_playback(const PlaybackPacket& pkt) override {
+        uint32_t rate = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (pkt.stream_id < rates_.size()) rate = rates_[pkt.stream_id];
+        }
+        if (rate > 0) {
+            const auto us = (pkt.pcm_len * 1000000ULL) / rate;
             std::this_thread::sleep_for(std::chrono::microseconds(us));
         }
-        return 0;
+        PlaybackCompleteFn cb;
+        {
+            std::lock_guard<std::mutex> lk(cb_mtx_);
+            cb = complete_cb_;
+        }
+        if (cb) {
+            cb(pkt.buffer_offset,
+               static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
+               0,
+               pkt.original_len);
+        }
     }
+
     uint32_t read_capture(uint32_t id, uint8_t* data, size_t len) override {
         std::memset(data, 0, len);
-        if (id < rates_.size() && rates_[id] > 0) {
-            const auto us = (len * 1000000ULL) / rates_[id];
+        uint32_t rate = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (id < rates_.size()) rate = rates_[id];
+        }
+        if (rate > 0) {
+            const auto us = (len * 1000000ULL) / rate;
             std::this_thread::sleep_for(std::chrono::microseconds(us));
         }
         return 0;
     }
+
     std::string name() const override { return "null"; }
 
 private:
     bool verbose_ = false;
+    std::mutex mtx_;
+    std::mutex cb_mtx_;
+    PlaybackCompleteFn complete_cb_;
     std::vector<uint32_t> rates_;
 };
 
@@ -124,7 +177,7 @@ bool send_welcome_with_fds(int client_fd, const vios::VioSConfig& cfg, const int
     cmsg->cmsg_len = CMSG_LEN(sizeof(int) * 5);
     std::memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * 5);
 
-    const ssize_t sent = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
+    const ssize_t sent = sendmsg(client_fd, &msg, kSendFlags);
     return sent == static_cast<ssize_t>(sizeof(cfg));
 }
 
@@ -134,7 +187,7 @@ bool send_io_status(int sock_fd, uint32_t offset, uint32_t status, uint32_t late
     msg.status.latency_bytes = latency_bytes;
     msg.buffer_offset = offset;
     msg.consumed_length = consumed;
-    const ssize_t sent = send(sock_fd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    const ssize_t sent = send(sock_fd, &msg, sizeof(msg), kSendFlags);
     return sent == static_cast<ssize_t>(sizeof(msg));
 }
 
@@ -237,6 +290,11 @@ void ViosServer::init_stream_table() {
     for (uint32_t i = 0; i < cfg_.output_streams; ++i) {
         add_stream(vios::AudioStreamDirection::VIRTIO_SND_D_OUTPUT, i, default_bus_node_name(i));
     }
+
+    stream_period_bytes_ = std::make_unique<std::atomic<uint32_t>[]>(streams_.size());
+    for (size_t i = 0; i < streams_.size(); ++i) {
+        stream_period_bytes_[i].store(streams_[i].period_bytes, std::memory_order_relaxed);
+    }
 }
 
 bool ViosServer::run(std::atomic<bool>& stop_flag) {
@@ -246,7 +304,7 @@ bool ViosServer::run(std::atomic<bool>& stop_flag) {
     }
 
     unlink(cfg_.socket_path.c_str());
-    listen_fd_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    listen_fd_ = socket(AF_UNIX, kSeqPacketType, 0);
     if (listen_fd_ < 0) {
         std::perror("[vios] socket(AF_UNIX, SOCK_SEQPACKET)");
         return false;
@@ -314,14 +372,11 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
         }
         if (tx_shm) munmap(tx_shm, cfg_.tx_shm_bytes);
         if (rx_shm) munmap(rx_shm, cfg_.rx_shm_bytes);
-        for (const auto& s : streams_) {
-            backend_->release_stream(s.stream_id);
-        }
     };
 
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ev_pair) < 0 ||
-        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tx_pair) < 0 ||
-        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, rx_pair) < 0) {
+    if (socketpair(AF_UNIX, kSeqPacketType, 0, ev_pair) < 0 ||
+        socketpair(AF_UNIX, kSeqPacketType, 0, tx_pair) < 0 ||
+        socketpair(AF_UNIX, kSeqPacketType, 0, rx_pair) < 0) {
         std::perror("[vios] socketpair");
         cleanup();
         return;
@@ -354,40 +409,54 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
     close(rx_pair[1]); rx_pair[1] = -1;
 
     std::atomic<bool> conn_alive{true};
+    std::mutex tx_send_mtx;
 
-    // TX playback thread (guest -> host PipeWire/ALSA)
+    auto send_tx_status = [&](uint32_t offset, uint32_t status, uint32_t latency, uint32_t consumed) {
+        if (!conn_alive.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(tx_send_mtx);
+        if (!conn_alive.load(std::memory_order_acquire)) return;
+        if (!send_io_status(tx_pair[0], offset, status, latency, consumed)) {
+            conn_alive.store(false, std::memory_order_release);
+        }
+    };
+
+    backend_->set_playback_complete_cb(send_tx_status);
+
+    // TX playback ingress thread (non-blocking: feeds each stream's staging pre-buffer)
     std::thread tx_thread([&]() {
         try_set_rt_priority(15);
         uint64_t total_pkts = 0;
         bool logged_crosvm_4b_fix = false;
         std::vector<uint8_t> tx_repair_buf;
-        while (conn_alive.load() && !stop_flag.load()) {
+        while (conn_alive.load(std::memory_order_acquire) && !stop_flag.load()) {
             pollfd pfd{tx_pair[0], POLLIN, 0};
             if (poll(&pfd, 1, 200) <= 0) continue;
 
             vios::IoTransferMsg msg{};
             const ssize_t n = recv(tx_pair[0], &msg, sizeof(msg), MSG_TRUNC);
             if (n <= 0) {
-                conn_alive.store(false);
+                conn_alive.store(false, std::memory_order_release);
                 break;
             }
             if (n < static_cast<ssize_t>(sizeof(msg))) continue;
 
             const uint32_t sid = msg.io_xfer.stream_id;
-            if (msg.buffer_offset + msg.buffer_len > cfg_.tx_shm_bytes) {
-                send_io_status(tx_pair[0], msg.buffer_offset,
-                               static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_IO_ERR), 0, 0);
+            if (sid >= streams_.size() || msg.buffer_offset + msg.buffer_len > cfg_.tx_shm_bytes) {
+                send_tx_status(msg.buffer_offset,
+                               static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_IO_ERR),
+                               0, 0);
                 continue;
             }
 
             const uint8_t* pcm_ptr = static_cast<const uint8_t*>(tx_shm) + msg.buffer_offset;
-            uint32_t latency = 0;
+            size_t pcm_len = msg.buffer_len;
+
             // Work around upstream crosvm vios_backend double-consume bug
             // (worker.rs read_obj + streams.rs reader.consume(4) drops the first 4 bytes
             // of every TX period, turning 4096B into 4092B = -977 ppm rate deficit).
             // Automatically becomes a zero-overhead no-op on patched crosvm builds.
             constexpr size_t kXferHdrBytes = sizeof(vios::virtio_snd_pcm_xfer);
-            const uint32_t expected_period = (sid < streams_.size()) ? streams_[sid].period_bytes : 0;
+            const uint32_t expected_period = stream_period_bytes_[sid].load(std::memory_order_acquire);
             if (expected_period > kXferHdrBytes &&
                 msg.buffer_len + kXferHdrBytes == expected_period &&
                 msg.buffer_len >= kXferHdrBytes) {
@@ -401,20 +470,21 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
                 tx_repair_buf.resize(expected_period);
                 std::memcpy(tx_repair_buf.data(), pcm_ptr, kXferHdrBytes);
                 std::memcpy(tx_repair_buf.data() + kXferHdrBytes, pcm_ptr, msg.buffer_len);
-                latency = backend_->write_playback(sid, tx_repair_buf.data(), tx_repair_buf.size());
-            } else {
-                latency = backend_->write_playback(sid, pcm_ptr, msg.buffer_len);
+                pcm_ptr = tx_repair_buf.data();
+                pcm_len = tx_repair_buf.size();
             }
-            if (!send_io_status(tx_pair[0], msg.buffer_offset,
-                                static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
-                                latency, msg.buffer_len)) {
-                conn_alive.store(false);
-                break;
-            }
+
+            PlaybackPacket pkt{};
+            pkt.stream_id = sid;
+            pkt.buffer_offset = msg.buffer_offset;
+            pkt.original_len = msg.buffer_len;
+            pkt.pcm_data = pcm_ptr;
+            pkt.pcm_len = pcm_len;
+            backend_->submit_playback(pkt);
 
             if (cfg_.verbose && (++total_pkts == 1 || (total_pkts % 500) == 0)) {
                 std::cout << "[vios-tx] stream=" << sid << " pkts=" << total_pkts
-                          << " len=" << msg.buffer_len << "B latency=" << latency << "B\n";
+                          << " len=" << msg.buffer_len << "B\n";
             }
         }
     });
@@ -422,14 +492,14 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
     // RX capture thread (host mic/silence -> guest)
     std::thread rx_thread([&]() {
         try_set_rt_priority(15);
-        while (conn_alive.load() && !stop_flag.load()) {
+        while (conn_alive.load(std::memory_order_acquire) && !stop_flag.load()) {
             pollfd pfd{rx_pair[0], POLLIN, 0};
             if (poll(&pfd, 1, 200) <= 0) continue;
 
             vios::IoTransferMsg msg{};
             const ssize_t n = recv(rx_pair[0], &msg, sizeof(msg), MSG_TRUNC);
             if (n <= 0) {
-                conn_alive.store(false);
+                conn_alive.store(false, std::memory_order_release);
                 break;
             }
             if (n < static_cast<ssize_t>(sizeof(msg))) continue;
@@ -446,28 +516,32 @@ void ViosServer::handle_client(int client_fd, std::atomic<bool>& stop_flag) {
             if (!send_io_status(rx_pair[0], msg.buffer_offset,
                                 static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
                                 latency, msg.buffer_len)) {
-                conn_alive.store(false);
+                conn_alive.store(false, std::memory_order_release);
                 break;
             }
         }
     });
 
     // Control loop runs on the accept thread
-    while (conn_alive.load() && !stop_flag.load()) {
+    while (conn_alive.load(std::memory_order_acquire) && !stop_flag.load()) {
         pollfd pfd{client_fd, POLLIN, 0};
         const int pr = poll(&pfd, 1, 200);
         if (pr <= 0) continue;
         if (!handle_control_msg(client_fd)) {
-            conn_alive.store(false);
+            conn_alive.store(false, std::memory_order_release);
             break;
         }
     }
 
-    conn_alive.store(false);
+    conn_alive.store(false, std::memory_order_release);
     shutdown(tx_pair[0], SHUT_RDWR);
     shutdown(rx_pair[0], SHUT_RDWR);
+    for (const auto& s : streams_) {
+        backend_->release_stream(s.stream_id);
+    }
     if (tx_thread.joinable()) tx_thread.join();
     if (rx_thread.joinable()) rx_thread.join();
+    backend_->set_playback_complete_cb(nullptr);
     cleanup();
 }
 
@@ -519,6 +593,7 @@ bool ViosServer::handle_control_msg(int ctrl_fd) {
             sd.format = p->format;
             sd.buffer_bytes = p->buffer_bytes;
             sd.period_bytes = p->period_bytes;
+            stream_period_bytes_[sid].store(p->period_bytes, std::memory_order_release);
             const bool ok = backend_->configure_stream(sd);
             return send_control_reply(ctrl_fd, ok ? vios::AudioStatus::VIRTIO_SND_S_OK
                                                   : vios::AudioStatus::VIRTIO_SND_S_IO_ERR);
@@ -563,7 +638,7 @@ bool ViosServer::send_control_reply(int ctrl_fd, vios::AudioStatus status, const
     if (payload && len > 0) {
         std::memcpy(reply.data() + sizeof(hdr), payload, len);
     }
-    const ssize_t sent = send(ctrl_fd, reply.data(), reply.size(), MSG_NOSIGNAL);
+    const ssize_t sent = send(ctrl_fd, reply.data(), reply.size(), kSendFlags);
     return sent == static_cast<ssize_t>(reply.size());
 }
 

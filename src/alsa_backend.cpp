@@ -67,6 +67,11 @@ public:
         return true;
     }
 
+    void set_playback_complete_cb(PlaybackCompleteFn cb) override {
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        complete_cb_ = std::move(cb);
+    }
+
     bool configure_stream(const StreamDescriptor& desc) override {
         if (desc.stream_id >= slots_.size()) return false;
         auto& slot = *slots_[desc.stream_id];
@@ -78,7 +83,7 @@ public:
         }
         slot.desc = desc;
         const uint32_t bps = std::max<uint32_t>(1, vios::format_bytes_per_sample(desc.format));
-        slot.frame_bytes = bps * std::max<uint32_t>(1, desc.channels);
+        slot.frame_bytes = bps * std::max<uint32_t>(1, static_cast<uint32_t>(desc.channels));
 
         const bool is_playback = (desc.direction == vios::AudioStreamDirection::VIRTIO_SND_D_OUTPUT);
         if (opts_.alsa_per_bus_loopback && is_playback) {
@@ -181,36 +186,45 @@ public:
         return true;
     }
 
-    uint32_t write_playback(uint32_t stream_id, const uint8_t* data, size_t len) override {
-        if (stream_id >= slots_.size()) return 0;
-        auto& slot = *slots_[stream_id];
-        std::lock_guard<std::mutex> lk(slot.mtx);
-        if (!slot.pcm || slot.frame_bytes == 0) return 0;
+    void submit_playback(const PlaybackPacket& pkt) override {
+        uint32_t latency = 0;
+        if (pkt.stream_id < slots_.size()) {
+            auto& slot = *slots_[pkt.stream_id];
+            std::lock_guard<std::mutex> lk(slot.mtx);
+            if (slot.pcm && slot.frame_bytes > 0) {
+                const snd_pcm_uframes_t total_frames = pkt.pcm_len / slot.frame_bytes;
+                snd_pcm_uframes_t written = 0;
+                while (written < total_frames) {
+                    snd_pcm_sframes_t rc = snd_pcm_writei(
+                        slot.pcm,
+                        pkt.pcm_data + written * slot.frame_bytes,
+                        total_frames - written);
+                    if (rc == -EPIPE) {
+                        snd_pcm_prepare(slot.pcm);
+                        continue;
+                    }
+                    if (rc < 0) {
+                        rc = snd_pcm_recover(slot.pcm, static_cast<int>(rc), 1);
+                        if (rc < 0) break;
+                        continue;
+                    }
+                    written += static_cast<snd_pcm_uframes_t>(rc);
+                }
 
-        const snd_pcm_uframes_t total_frames = len / slot.frame_bytes;
-        snd_pcm_uframes_t written = 0;
-        while (written < total_frames) {
-            snd_pcm_sframes_t rc = snd_pcm_writei(
-                slot.pcm,
-                data + written * slot.frame_bytes,
-                total_frames - written);
-            if (rc == -EPIPE) {
-                snd_pcm_prepare(slot.pcm);
-                continue;
+                snd_pcm_sframes_t delay = 0;
+                if (snd_pcm_delay(slot.pcm, &delay) == 0 && delay > 0) {
+                    latency = static_cast<uint32_t>(delay * slot.frame_bytes);
+                }
             }
-            if (rc < 0) {
-                rc = snd_pcm_recover(slot.pcm, static_cast<int>(rc), 1);
-                if (rc < 0) break;
-                continue;
-            }
-            written += static_cast<snd_pcm_uframes_t>(rc);
         }
 
-        snd_pcm_sframes_t delay = 0;
-        if (snd_pcm_delay(slot.pcm, &delay) == 0 && delay > 0) {
-            return static_cast<uint32_t>(delay * slot.frame_bytes);
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        if (complete_cb_) {
+            complete_cb_(pkt.buffer_offset,
+                         static_cast<uint32_t>(vios::AudioStatus::VIRTIO_SND_S_OK),
+                         latency,
+                         pkt.original_len);
         }
-        return 0;
     }
 
     uint32_t read_capture(uint32_t stream_id, uint8_t* data, size_t len) override {
@@ -259,6 +273,8 @@ public:
 
 private:
     BackendOptions opts_;
+    std::mutex cb_mtx_;
+    PlaybackCompleteFn complete_cb_;
     std::vector<std::unique_ptr<AlsaSlot>> slots_;
 };
 
