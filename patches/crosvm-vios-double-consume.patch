@@ -1,0 +1,48 @@
+From: Peter Winzell <peter.winzell@neurawin.net>
+Subject: [PATCH] devices: virtio-snd: vios_backend: fix double-consume of virtio_snd_pcm_xfer header
+
+In vios_backend/worker.rs (io_loop), each popped TX/RX DescriptorChain
+reads the 4-byte virtio_snd_pcm_xfer header using
+`avail_desc.reader.read_obj()`, which already calls `Reader::consume(4)`
+(devices/src/virtio/descriptor_utils.rs) before forwarding the
+DescriptorChain in `StreamMsg::Buffer(avail_desc)`.
+
+When Stream::maybe_process_queued_buffers() in
+vios_backend/streams.rs later processes that DescriptorChain, it calls
+`reader.consume(std::mem::size_of::<virtio_snd_pcm_xfer>())` a second
+time. On capture (RX) streams the reader is already empty so the call is
+a no-op, but on playback (TX) streams it silently discards the first
+4 bytes of PCM payload (one full 16-bit stereo sample frame) on every
+period — turning 4096-byte periods into 4092 bytes (-976.6 ppm rate
+deficit plus a 1-frame discontinuity every 21.33 ms at 48 kHz) while
+crosvm's period timer still paces completions for the full 4096 bytes.
+
+Remove the redundant reader.consume() call and scope `reader` to the
+playback branch where it is used.
+
+Note: On older AOSP external/crosvm trees (prior to commit
+d1bff6c0f56f52f18e25fbab39742ef55fb39671, "crosvm: split virtio-snd into
+a separate crate"), the target file path is:
+  devices/src/virtio/snd/vios_backend/streams.rs
+
+--- a/devices/device_virtio_snd/src/vios_backend/streams.rs
++++ b/devices/device_virtio_snd/src/vios_backend/streams.rs
+@@ -254,10 +254,6 @@ impl Stream {
+         match self.current_state {
+             StreamState::Started => {
+                 while let Some(mut desc) = self.buffer_queue.pop_front() {
+-                    let reader = &mut desc.reader;
+-                    // Ignore the first buffer, it was already read by the time this thread
+-                    // receives the descriptor
+-                    reader.consume(std::mem::size_of::<virtio_snd_pcm_xfer>());
+                     let writer = &mut desc.writer;
+                     let io_res = if self.capture {
+                         let buffer_size =
+@@ -268,6 +264,7 @@ impl Stream {
+                             |vslice| writer.write_from_volatile_slice(*vslice),
+                         )
+                     } else {
++                        let reader = &mut desc.reader;
+                         self.vios_client.lock().inject_audio_data(
+                             self.stream_id,
+                             reader.available_bytes(),

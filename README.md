@@ -91,6 +91,8 @@ Other backend examples:
 ```bash
 ~/start-fenrir.sh
 ```
+*(Tip: When using Cuttlefish's Chromium WebRTC kiosk alongside `cf-audio-reroute`, launch Chromium with `--mute-audio --disable-audio-output` so its idle WebRTC audio sink does not contend with PipeWire's quantum on your USB DAC.)*
+
 On the host, verify independent active AAOS buses while playing music in VLC, turn-by-turn offline neural TTS (Sherpa-ONNX Piper) in Organic Maps, and recording from the host USB microphone inside the AAOS guest:
 ```bash
 pw-top
@@ -106,9 +108,17 @@ adb -s 127.0.0.1:6520 shell "tinyplay /data/local/tmp/mic_test.wav -D 0 -d 0"
 
 ---
 
-## Upstreamable Cuttlefish Host Patch (Phase 2)
+## Upstreamable Patches
 
-For native `cvd start --external_audio_server_path=/tmp/cf-audio-reroute.sock` support without a wrapper script, see [patches/cuttlefish-external-audio.patch](patches/cuttlefish-external-audio.patch).
+- **Upstream `crosvm` 4-byte playback fix:** [patches/crosvm-vios-double-consume.patch](patches/crosvm-vios-double-consume.patch) fixes a double-consume bug in `crosvm`'s `vios_backend` (`worker.rs` + `streams.rs`) that silently drops the first 4 bytes (one stereo S16LE frame) of every playback period (`-976.6 ppm` rate deficit). Until your `crosvm` binary is rebuilt with this patch, `cf-audio-reroute` automatically detects the `period - 4` signature and restores the period length—turning into a zero-overhead no-op once patched.
+- **Cuttlefish Phase-2 host flag:** [patches/cuttlefish-external-audio.patch](patches/cuttlefish-external-audio.patch) adds native `cvd start --external_audio_server_path=/tmp/cf-audio-reroute.sock` support without needing a wrapper hook.
+
+---
+
+## Technical Write-Up
+
+For architecture details, `crosvm` root-cause trace, and Raspberry Pi 5 scheduling benchmarks, see the engineering post:
+- [Decoupling Cuttlefish Audio from WebRTC: Per-Bus PipeWire Routing, a crosvm 4-Byte Bug, and Pi 5 Scheduling Limits](https://neurawin.net/blog/decoupling-cuttlefish-audio-from-webrtc/)
 
 ---
 
